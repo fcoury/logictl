@@ -1,0 +1,50 @@
+# logictl configuration — set-and-forget replacement for Logitech G Hub
+# Generated from your current G Hub settings.
+
+[powerplay]
+# Hex RGB color for the POWERPLAY mat logo LED, or "off"
+led_color = "#00265d"
+persist_nv = true
+
+[mouse]
+# Program hardware Onboard Memory and switch into Onboard Mode (no daemon needed)
+onboard_mode = true
+# 1-based onboard profile slot (1..=5)
+profile_slot = 1
+# Wireless (and default wired) polling rate in Hz: 125, 250, 500, 1000, 2000, 4000, 8000
+polling_rate_hz = 1000
+# 1-based index of active/default DPI stage in dpi_levels
+active_dpi_index = 5
+# 1-based index of DPI shift stage
+shift_dpi_index = 1
+# Up to 5 DPI levels
+dpi_levels = [800, 1200, 1600, 2400, 3200]
+# Lift-off distance: 1 = Low, 2 = Medium, 3 = High
+lod = 2
+
+[mouse.buttons]
+# Supported bindings:
+#   Mouse: left_click, right_click, middle_click, back, forward
+#   Media: volume_up, volume_down, mute, play_pause, next_track, prev_track
+#   DPI:   dpi_up, dpi_down, dpi_cycle, dpi_shift
+#   Other: disabled, or raw hex "raw:800300e9"
+g1 = "left_click"
+g2 = "right_click"
+g3 = "middle_click"
+g4 = "volume_down"
+g5 = "volume_up"
+
+[mouse.hits]
+# PRO X2 SUPERSTRIKE Haptic Inductive Trigger System (HITS)
+actuation_point = 5        # 1..=10
+click_haptics = 3          # 0..=6
+rapid_trigger = 2          # 1..=5
+rapid_trigger_enabled = false
+
+[litra_glow]
+# Litra Glow supports 20..=250 lumens (G Hub's "20" = 20 lumens)
+brightness_lumens = 20
+# Color temperature in Kelvin (2700..=6500, step 100)
+temperature_k = 5000
+# Uncomment to force power state on `logictl apply`:
+# power = false
