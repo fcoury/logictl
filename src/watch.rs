@@ -14,29 +14,24 @@ type CFTypeRef = *const c_void;
 type CFAllocatorRef = *const c_void;
 type CFStringRef = *const c_void;
 type CFNumberRef = *const c_void;
-type CFDictionaryRef = *const c_void;
+type CFMutableDictionaryRef = *mut c_void;
 type CFRunLoopRef = *const c_void;
-type IOHIDManagerRef = *mut c_void;
-type IOHIDDeviceRef = *mut c_void;
+type CFRunLoopSourceRef = *const c_void;
+type IONotificationPortRef = *mut c_void;
+type IOIterator = u32;
+type IOObject = u32;
 type IOReturn = i32;
 
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_CF_NUMBER_SINT32_TYPE: isize = 3;
-const K_IO_HID_OPTIONS_TYPE_NONE: u32 = 0;
+const K_IO_MAIN_PORT_DEFAULT: u32 = 0;
 
-type IOHIDDeviceCallback = extern "C" fn(
-    context: *mut c_void,
-    result: IOReturn,
-    sender: *mut c_void,
-    device: IOHIDDeviceRef,
-);
+type IOServiceMatchingCallback = extern "C" fn(refcon: *mut c_void, iterator: IOIterator);
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFAllocatorDefault: CFAllocatorRef;
     static kCFRunLoopDefaultMode: CFStringRef;
-    static kCFTypeDictionaryKeyCallBacks: c_void;
-    static kCFTypeDictionaryValueCallBacks: c_void;
 
     fn CFStringCreateWithCString(
         alloc: CFAllocatorRef,
@@ -48,34 +43,32 @@ unsafe extern "C" {
         the_type: isize,
         value_ptr: *const c_void,
     ) -> CFNumberRef;
-    fn CFDictionaryCreate(
-        allocator: CFAllocatorRef,
-        keys: *const CFTypeRef,
-        values: *const CFTypeRef,
-        num_values: isize,
-        key_callbacks: *const c_void,
-        value_callbacks: *const c_void,
-    ) -> CFDictionaryRef;
+    fn CFDictionarySetValue(
+        dict: CFMutableDictionaryRef,
+        key: CFTypeRef,
+        value: CFTypeRef,
+    );
     fn CFRelease(cf: CFTypeRef);
     fn CFRunLoopGetCurrent() -> CFRunLoopRef;
+    fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     fn CFRunLoopRun();
 }
 
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
-    fn IOHIDManagerCreate(allocator: CFAllocatorRef, options: u32) -> IOHIDManagerRef;
-    fn IOHIDManagerSetDeviceMatching(manager: IOHIDManagerRef, matching: CFDictionaryRef);
-    fn IOHIDManagerRegisterDeviceMatchingCallback(
-        manager: IOHIDManagerRef,
-        callback: IOHIDDeviceCallback,
-        context: *mut c_void,
-    );
-    fn IOHIDManagerScheduleWithRunLoop(
-        manager: IOHIDManagerRef,
-        run_loop: CFRunLoopRef,
-        run_loop_mode: CFStringRef,
-    );
-    fn IOHIDManagerOpen(manager: IOHIDManagerRef, options: u32) -> IOReturn;
+    fn IONotificationPortCreate(main_port: u32) -> IONotificationPortRef;
+    fn IONotificationPortGetRunLoopSource(notify: IONotificationPortRef) -> CFRunLoopSourceRef;
+    fn IOServiceMatching(name: *const i8) -> CFMutableDictionaryRef;
+    fn IOServiceAddMatchingNotification(
+        notify_port: IONotificationPortRef,
+        notification_type: *const i8,
+        matching: CFMutableDictionaryRef,
+        callback: IOServiceMatchingCallback,
+        refcon: *mut c_void,
+        notification: *mut IOIterator,
+    ) -> IOReturn;
+    fn IOIteratorNext(iterator: IOIterator) -> IOObject;
+    fn IOObjectRelease(object: IOObject) -> IOReturn;
 }
 
 struct TriggerState {
@@ -99,14 +92,25 @@ impl TriggerState {
     }
 }
 
-extern "C" fn on_logitech_hid_matched(
-    context: *mut c_void,
-    _result: IOReturn,
-    _sender: *mut c_void,
-    _device: IOHIDDeviceRef,
-) {
-    if !context.is_null() {
-        let state = unsafe { &*(context as *const TriggerState) };
+fn drain_iterator(iterator: IOIterator) -> usize {
+    let mut count = 0usize;
+    unsafe {
+        loop {
+            let service = IOIteratorNext(iterator);
+            if service == 0 {
+                break;
+            }
+            IOObjectRelease(service);
+            count += 1;
+        }
+    }
+    count
+}
+
+extern "C" fn on_usb_device_matched(refcon: *mut c_void, iterator: IOIterator) {
+    let count = drain_iterator(iterator);
+    if count > 0 && !refcon.is_null() {
+        let state = unsafe { &*(refcon as *const TriggerState) };
         state.bump();
     }
 }
@@ -118,9 +122,10 @@ fn timestamp_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Runs a zero-CPU-idle native macOS IOKit `IOHIDManager` event loop that watches for
-/// Logitech (`0x046d`) USB HID device arrivals (such as KVM / USB switch reconnects)
-/// and invokes `on_trigger` after a quiet debounce window.
+/// Runs a zero-CPU-idle native macOS IOKit `IOServiceAddMatchingNotification` loop watching
+/// `IOUSBHostDevice` arrivals for Logitech (`idVendor == 0x046d`). Does not require Input
+/// Monitoring permissions and fires immediately whenever a KVM / USB switch reconnects
+/// POWERPLAY or Litra Glow.
 pub fn run_hotplug_watcher<F>(debounce_ms: u64, on_trigger: F) -> Result<()>
 where
     F: Fn() -> bool + Send + 'static,
@@ -146,8 +151,7 @@ where
                 *guard
             };
 
-            // Wait for the burst of HID interface arrivals (e.g. 9 interfaces across
-            // POWERPLAY + Litra Glow on a KVM switch) to finish settling.
+            // Wait for USB hub + POWERPLAY + Litra Glow arrival burst to settle.
             loop {
                 thread::sleep(debounce);
                 let current = *worker_state
@@ -161,7 +165,10 @@ where
             }
 
             last_applied = generation;
-            println!("[{}] Logitech USB device arrived — applying config...", timestamp_secs());
+            println!(
+                "[{}] Logitech USB device arrived — applying config...",
+                timestamp_secs()
+            );
             let all_ok = on_trigger();
             if !all_ok {
                 // Wireless mouse link can take ~1-2s to wake after receiver reconnect; retry once.
@@ -175,14 +182,24 @@ where
         }
     });
 
-    // Build IOHIDManager matching dictionary: { "VendorID": 0x046d }
     unsafe {
-        let manager = IOHIDManagerCreate(kCFAllocatorDefault, K_IO_HID_OPTIONS_TYPE_NONE);
-        if manager.is_null() {
-            bail!("IOHIDManagerCreate returned null");
+        let notify_port = IONotificationPortCreate(K_IO_MAIN_PORT_DEFAULT);
+        if notify_port.is_null() {
+            bail!("IONotificationPortCreate returned null");
+        }
+        let run_loop_source = IONotificationPortGetRunLoopSource(notify_port);
+        if run_loop_source.is_null() {
+            bail!("IONotificationPortGetRunLoopSource returned null");
+        }
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), run_loop_source, kCFRunLoopDefaultMode);
+
+        let class_name = CString::new("IOUSBHostDevice")?;
+        let matching = IOServiceMatching(class_name.as_ptr());
+        if matching.is_null() {
+            bail!("IOServiceMatching(IOUSBHostDevice) returned null");
         }
 
-        let key_cstr = CString::new("VendorID")?;
+        let key_cstr = CString::new("idVendor")?;
         let key = CFStringCreateWithCString(
             kCFAllocatorDefault,
             key_cstr.as_ptr(),
@@ -194,36 +211,42 @@ where
             K_CF_NUMBER_SINT32_TYPE,
             (&raw const vid).cast::<c_void>(),
         );
-        let keys = [key];
-        let vals = [val];
-        let dict = CFDictionaryCreate(
-            kCFAllocatorDefault,
-            keys.as_ptr(),
-            vals.as_ptr(),
-            1,
-            &raw const kCFTypeDictionaryKeyCallBacks,
-            &raw const kCFTypeDictionaryValueCallBacks,
-        );
-
-        IOHIDManagerSetDeviceMatching(manager, dict);
-        CFRelease(dict);
+        CFDictionarySetValue(matching, key, val);
         CFRelease(val);
         CFRelease(key);
 
-        // Keep `state` alive for the lifetime of the run loop.
-        let ctx_ptr = Arc::into_raw(state) as *mut c_void;
-        IOHIDManagerRegisterDeviceMatchingCallback(manager, on_logitech_hid_matched, ctx_ptr);
-        IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
+        let notif_type = CString::new("IOServiceFirstMatch")?;
+        let mut iterator: IOIterator = 0;
 
-        let open_res = IOHIDManagerOpen(manager, K_IO_HID_OPTIONS_TYPE_NONE);
-        if open_res != 0 {
-            bail!("IOHIDManagerOpen failed with IOReturn 0x{:08x}", open_res);
+        // Keep `state` alive for the lifetime of the run loop.
+        let ctx_ptr = Arc::into_raw(Arc::clone(&state)) as *mut c_void;
+        // Note: IOServiceAddMatchingNotification consumes one reference to `matching`.
+        let kr = IOServiceAddMatchingNotification(
+            notify_port,
+            notif_type.as_ptr(),
+            matching,
+            on_usb_device_matched,
+            ctx_ptr,
+            &raw mut iterator,
+        );
+        if kr != 0 {
+            bail!(
+                "IOServiceAddMatchingNotification failed with IOReturn 0x{:08x}",
+                kr
+            );
+        }
+
+        // Arm the notification by draining already-attached devices; trigger once if any exist.
+        let initial = drain_iterator(iterator);
+        if initial > 0 {
+            state.bump();
         }
 
         println!(
-            "[{}] Watching for Logitech (0x{:04x}) USB arrivals (debounce {}ms)...",
+            "[{}] Watching IOUSBHostDevice arrivals for Logitech (0x{:04x}, initial={}, debounce={}ms)...",
             timestamp_secs(),
             LOGITECH_VID,
+            initial,
             debounce_ms
         );
         CFRunLoopRun();

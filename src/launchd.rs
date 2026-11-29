@@ -12,7 +12,18 @@ pub fn plist_path() -> Result<PathBuf> {
         .join(format!("{LABEL}.plist")))
 }
 
-/// Installs a macOS LaunchAgent.
+fn current_uid() -> Result<String> {
+    let out = Command::new("id")
+        .arg("-u")
+        .output()
+        .context("failed to query current uid")?;
+    if !out.status.success() {
+        return Err(anyhow!("`id -u` exited with status {}", out.status));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Installs a macOS LaunchAgent into the user's `gui/<uid>` domain.
 ///
 /// - When `watch` is `true` (default): runs `logictl watch` as a tiny background
 ///   IOKit USB hotplug listener (0% CPU idle) that automatically re-applies your
@@ -83,19 +94,28 @@ pub fn install_agent(
     std::fs::write(&plist, content)
         .with_context(|| format!("failed to write LaunchAgent plist to {}", plist.display()))?;
 
-    // Unload if previously loaded, then load cleanly.
+    let domain = format!("gui/{}", current_uid()?);
+    let service = format!("{domain}/{LABEL}");
+
+    // Bootout any previous instance and wait briefly for launchd teardown before bootstrapping.
+    let booted_out = Command::new("launchctl")
+        .args(["bootout", &service])
+        .status()
+        .is_ok_and(|s| s.success());
+    if booted_out {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
     let _ = Command::new("launchctl")
-        .args(["unload", "-w"])
-        .arg(&plist)
+        .args(["enable", &service])
         .status();
     let status = Command::new("launchctl")
-        .args(["load", "-w"])
+        .args(["bootstrap", &domain])
         .arg(&plist)
         .status()
-        .context("failed to run launchctl load")?;
+        .context("failed to run launchctl bootstrap")?;
     if !status.success() {
         return Err(anyhow!(
-            "launchctl load exited with status {} (plist written at {})",
+            "launchctl bootstrap exited with status {} (plist written at {})",
             status,
             plist.display()
         ));
@@ -106,11 +126,13 @@ pub fn install_agent(
 
 pub fn uninstall_agent() -> Result<PathBuf> {
     let plist = plist_path()?;
-    if plist.exists() {
+    if let Ok(uid) = current_uid() {
+        let service = format!("gui/{uid}/{LABEL}");
         let _ = Command::new("launchctl")
-            .args(["unload", "-w"])
-            .arg(&plist)
+            .args(["bootout", &service])
             .status();
+    }
+    if plist.exists() {
         std::fs::remove_file(&plist)
             .with_context(|| format!("failed to remove {}", plist.display()))?;
     }
