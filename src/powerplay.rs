@@ -124,6 +124,31 @@ pub async fn set_led_color(
     Ok(())
 }
 
-pub async fn apply_config(chan: Arc<HidppChannel>, cfg: &PowerplayConfig) -> Result<()> {
-    set_led_color(chan, &cfg.led_color, cfg.persist_nv).await
+pub async fn apply_config(chan: Arc<HidppChannel>, cfg: &PowerplayConfig) -> Result<bool> {
+    let target_rgb = parse_rgb_hex(&cfg.led_color)?;
+    let dev = open_powerplay(chan.clone()).await?;
+    let led = dev
+        .get_feature::<ColorLedEffectsFeature>()
+        .ok_or_else(|| anyhow!("POWERPLAY does not expose ColorLedEffects (0x8070)"))?;
+
+    let is_firmware = if let Some(v1) = dev.get_feature::<ColorLedEffectsV1Feature>() {
+        v1.get_sw_control()
+            .await
+            .ok()
+            .is_some_and(|s| s.control == SwControl::Firmware)
+    } else {
+        true
+    };
+
+    if is_firmware {
+        if let Ok(cur) = led.get_current_color(0).await {
+            let expected = target_rgb.unwrap_or((0, 0, 0));
+            if (cur.red, cur.green, cur.blue) == expected {
+                return Ok(false);
+            }
+        }
+    }
+
+    set_led_color(chan, &cfg.led_color, cfg.persist_nv).await?;
+    Ok(true)
 }

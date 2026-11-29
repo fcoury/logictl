@@ -349,14 +349,23 @@ pub async fn write_sector(
     Ok(())
 }
 
-/// Applies the full mouse configuration:
+#[derive(Debug, Clone, Copy)]
+pub struct MouseApplyOutcome {
+    pub flash_written: bool,
+    pub mode_updated: bool,
+    pub dpi_slot_updated: bool,
+}
+
+/// Applies the full mouse configuration with zero redundant flash wear:
 /// 1. Reads current onboard sector for `profile_slot` (preserving unknown/factory bytes).
-/// 2. Patches DPI table, default/shift DPI index, polling rates, buttons, HITS, and CRC-16.
-/// 3. Flashes the sector and verifies read-back byte-for-byte.
+/// 2. Patches a copy with DPI table, default/shift DPI index, polling rates, buttons, HITS, and CRC-16.
+/// 3. Flashes the sector ONLY if the patched bytes differ from flash (with read-back verification).
 /// 4. Ensures the profile slot is enabled in directory sector `0x0000` if needed.
-/// 5. Switches to Onboard Memory Mode (or Host Mode if `onboard_mode = false`) and activates the slot.
-/// 6. Also applies live HITS settings over `0x1B0C` if in Host mode.
-pub async fn apply_config(chan: Arc<HidppChannel>, cfg: &MouseConfig) -> Result<()> {
+/// 5. Ensures Onboard Memory Mode (or Host Mode) and active DPI stage match config.
+pub async fn apply_config(
+    chan: Arc<HidppChannel>,
+    cfg: &MouseConfig,
+) -> Result<MouseApplyOutcome> {
     let (dev, table) = find_mouse(chan.clone()).await?;
     let obp = dev
         .get_feature::<OnboardProfilesFeature>()
@@ -390,16 +399,19 @@ pub async fn apply_config(chan: Arc<HidppChannel>, cfg: &MouseConfig) -> Result<
     }
 
     let sector = u16::from(cfg.profile_slot);
-    let mut sector_bytes = read_sector(&obp, &info, sector).await?;
+    let current_bytes = read_sector(&obp, &info, sector).await?;
+    let mut desired_bytes = current_bytes.clone();
+    patch_format8_profile(&mut desired_bytes, cfg)?;
 
-    // Verify existing CRC before patching (warn-only if previously uninitialized/0xFF)
-    patch_format8_profile(&mut sector_bytes, cfg)?;
-
-    // Write the updated profile sector and verify read-back
-    write_sector(&chan, dev.device_index, obp_slot, sector, &sector_bytes).await?;
-    let verify = read_sector(&obp, &info, sector).await?;
-    if verify != sector_bytes {
-        bail!("Onboard profile read-back verification failed for sector 0x{sector:04x}");
+    let mut flash_written = false;
+    if desired_bytes != current_bytes {
+        // Write the updated profile sector and verify read-back byte-for-byte
+        write_sector(&chan, dev.device_index, obp_slot, sector, &desired_bytes).await?;
+        let verify = read_sector(&obp, &info, sector).await?;
+        if verify != desired_bytes {
+            bail!("Onboard profile read-back verification failed for sector 0x{sector:04x}");
+        }
+        flash_written = true;
     }
 
     // Ensure the target profile slot is marked enabled in user directory sector 0x0000
@@ -417,33 +429,57 @@ pub async fn apply_config(chan: Arc<HidppChannel>, cfg: &MouseConfig) -> Result<
         let crc = crc16_ccitt(&dir_bytes[..FMT8_CRC_OFF]);
         dir_bytes[FMT8_CRC_OFF..FMT8_CRC_OFF + 2].copy_from_slice(&crc.to_be_bytes());
         write_sector(&chan, dev.device_index, obp_slot, 0x0000, &dir_bytes).await?;
+        flash_written = true;
     }
 
+    let current_mode = obp.get_mode().await.ok();
+    let current_profile = obp.get_current_profile().await.ok().flatten().map(|n| n.get());
+    let mut mode_updated = false;
+    let mut dpi_slot_updated = false;
+
     if cfg.onboard_mode {
-        obp.set_mode(OnboardMode::Onboard)
-            .await
-            .context("failed to enable Onboard Memory Mode")?;
-        if let Some(slot_nz) = NonZeroU8::new(cfg.profile_slot) {
-            obp.set_current_profile(slot_nz)
+        if flash_written || current_mode != Some(OnboardMode::Onboard) {
+            obp.set_mode(OnboardMode::Onboard)
                 .await
-                .with_context(|| format!("failed to activate onboard profile {}", cfg.profile_slot))?;
+                .context("failed to enable Onboard Memory Mode")?;
+            mode_updated = true;
         }
-        // Immediately activate the configured 0-based DPI stage in onboard mode
-        // (some firmware retains the previous active resolution index until explicitly set).
-        let dpi_idx = cfg.active_dpi_index - 1;
-        send_v20_short(
-            &chan,
-            dev.device_index,
-            obp_slot,
-            FN_SET_ACTIVE_RESOLUTION,
-            [dpi_idx, 0, 0],
-        )
-        .await
-        .with_context(|| format!("failed to set active onboard DPI index to {dpi_idx}"))?;
-    } else {
-        obp.set_mode(OnboardMode::Host)
+        if flash_written || mode_updated || current_profile != Some(cfg.profile_slot) {
+            if let Some(slot_nz) = NonZeroU8::new(cfg.profile_slot) {
+                obp.set_current_profile(slot_nz).await.with_context(|| {
+                    format!("failed to activate onboard profile {}", cfg.profile_slot)
+                })?;
+                mode_updated = true;
+            }
+        }
+        // Verify active DPI index in onboard mode and update only if needed.
+        let target_dpi_idx = cfg.active_dpi_index - 1;
+        let current_dpi_idx =
+            send_v20_short(&chan, dev.device_index, obp_slot, FN_GET_ACTIVE_RESOLUTION, [0, 0, 0])
+                .await
+                .ok()
+                .map(|p| p[0]);
+        if flash_written || mode_updated || current_dpi_idx != Some(target_dpi_idx) {
+            send_v20_short(
+                &chan,
+                dev.device_index,
+                obp_slot,
+                FN_SET_ACTIVE_RESOLUTION,
+                [target_dpi_idx, 0, 0],
+            )
             .await
-            .context("failed to set Host Mode")?;
+            .with_context(|| {
+                format!("failed to set active onboard DPI index to {target_dpi_idx}")
+            })?;
+            dpi_slot_updated = true;
+        }
+    } else {
+        if current_mode != Some(OnboardMode::Host) {
+            obp.set_mode(OnboardMode::Host)
+                .await
+                .context("failed to set Host Mode")?;
+            mode_updated = true;
+        }
         if let Some(hits) = &cfg.hits {
             if let Some(hits_slot) = feature_slot(&table, FEATURE_ANALOG_BUTTONS) {
                 set_hits_button(&chan, dev.device_index, hits_slot, 0, hits).await?;
@@ -452,7 +488,11 @@ pub async fn apply_config(chan: Arc<HidppChannel>, cfg: &MouseConfig) -> Result<
         }
     }
 
-    Ok(())
+    Ok(MouseApplyOutcome {
+        flash_written,
+        mode_updated,
+        dpi_slot_updated,
+    })
 }
 
 pub async fn set_onboard_mode(

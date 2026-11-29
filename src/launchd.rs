@@ -12,9 +12,17 @@ pub fn plist_path() -> Result<PathBuf> {
         .join(format!("{LABEL}.plist")))
 }
 
-/// Installs a one-shot macOS LaunchAgent that runs `logictl apply` at login
-/// and exits immediately (zero resident daemon).
-pub fn install_agent(binary_path: Option<PathBuf>) -> Result<PathBuf> {
+/// Installs a macOS LaunchAgent.
+///
+/// - When `watch` is `true` (default): runs `logictl watch` as a tiny background
+///   IOKit USB hotplug listener (0% CPU idle) that automatically re-applies your
+///   config at login and whenever a KVM / USB switch reconnects Logitech gear.
+/// - When `watch` is `false`: runs `logictl apply` once at login and exits.
+pub fn install_agent(
+    binary_path: Option<PathBuf>,
+    watch: bool,
+    debounce_ms: u64,
+) -> Result<(PathBuf, PathBuf)> {
     let bin = match binary_path {
         Some(p) => p,
         None => std::env::current_exe().context("could not resolve current logictl path")?,
@@ -35,6 +43,20 @@ pub fn install_agent(binary_path: Option<PathBuf>) -> Result<PathBuf> {
     std::fs::create_dir_all(&log_dir)?;
     let log_file = log_dir.join("logictl.log");
 
+    let (args_xml, extra_xml) = if watch {
+        (
+            format!(
+                "        <string>{bin_str}</string>\n        <string>watch</string>\n        <string>--debounce-ms</string>\n        <string>{debounce_ms}</string>"
+            ),
+            "    <key>KeepAlive</key>\n    <true/>\n    <key>ProcessType</key>\n    <string>Background</string>\n",
+        )
+    } else {
+        (
+            format!("        <string>{bin_str}</string>\n        <string>apply</string>"),
+            "",
+        )
+    };
+
     let content = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -44,12 +66,11 @@ pub fn install_agent(binary_path: Option<PathBuf>) -> Result<PathBuf> {
     <string>{LABEL}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{bin_str}</string>
-        <string>apply</string>
+{args_xml}
     </array>
     <key>RunAtLoad</key>
     <true/>
-    <key>StandardOutPath</key>
+{extra_xml}    <key>StandardOutPath</key>
     <string>{log}</string>
     <key>StandardErrorPath</key>
     <string>{log}</string>
@@ -80,7 +101,7 @@ pub fn install_agent(binary_path: Option<PathBuf>) -> Result<PathBuf> {
         ));
     }
 
-    Ok(plist)
+    Ok((plist, log_file))
 }
 
 pub fn uninstall_agent() -> Result<PathBuf> {

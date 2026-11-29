@@ -4,8 +4,9 @@ mod litra_ctl;
 mod powerplay;
 mod superstrike;
 mod transport;
+mod watch;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -54,11 +55,17 @@ enum Commands {
     },
     /// Show concise live status of mouse, POWERPLAY, and Litra Glow
     Status,
-    /// Apply all configured settings from config.toml to hardware
+    /// Apply all configured settings from config.toml to hardware (skips redundant flash writes)
     Apply {
-        /// Skip flashing the mouse onboard profile (only apply POWERPLAY + Litra)
+        /// Skip the mouse (only apply POWERPLAY + Litra)
         #[arg(long)]
         skip_mouse: bool,
+    },
+    /// Watch for Logitech USB arrivals (KVM / USB switch / wake) and automatically apply config
+    Watch {
+        /// Quiet debounce window in milliseconds after USB arrival burst
+        #[arg(long, default_value_t = 800)]
+        debounce_ms: u64,
     },
     /// Detailed read-only probe of connected Logitech HID++ devices and features
     Probe {
@@ -81,11 +88,17 @@ enum Commands {
         #[command(subcommand)]
         action: MouseAction,
     },
-    /// Install a one-shot macOS LaunchAgent to run `logictl apply` at login
+    /// Install a macOS LaunchAgent (defaults to `watch` mode for KVM/hotplug auto-apply)
     InstallAgent {
         /// Path to installed logictl binary (defaults to current executable)
         #[arg(long)]
         bin: Option<PathBuf>,
+        /// Run `logictl apply` once at login and exit instead of watching for USB hotplug
+        #[arg(long)]
+        once: bool,
+        /// Debounce window in ms when running in watch mode
+        #[arg(long, default_value_t = 800)]
+        debounce_ms: u64,
     },
     /// Remove the macOS LaunchAgent
     UninstallAgent,
@@ -159,13 +172,25 @@ fn main() -> Result<()> {
         Commands::Apply { skip_mouse } => {
             block_on(cmd_apply(cli.config.as_deref(), skip_mouse))
         }
+        Commands::Watch { debounce_ms } => watch::watch_with_config(cli.config, debounce_ms, |p| {
+            block_on(apply_best_effort(p))
+        }),
         Commands::Probe { dump_onboard } => block_on(cmd_probe(dump_onboard)),
         Commands::Litra { action } => cmd_litra(action),
         Commands::Powerplay { action } => block_on(cmd_powerplay(action)),
         Commands::Mouse { action } => block_on(cmd_mouse(action)),
-        Commands::InstallAgent { bin } => {
-            let plist = launchd::install_agent(bin)?;
-            println!("Installed LaunchAgent at {}", plist.display());
+        Commands::InstallAgent {
+            bin,
+            once,
+            debounce_ms,
+        } => {
+            let (plist, log) = launchd::install_agent(bin, !once, debounce_ms)?;
+            println!(
+                "Installed LaunchAgent ({}) at {}",
+                if once { "login one-shot" } else { "USB hotplug watch" },
+                plist.display()
+            );
+            println!("Logs: {}", log.display());
             Ok(())
         }
         Commands::UninstallAgent => {
@@ -270,7 +295,7 @@ async fn cmd_status() -> Result<()> {
     Ok(())
 }
 
-async fn cmd_apply(config_path: Option<&std::path::Path>, skip_mouse: bool) -> Result<()> {
+async fn cmd_apply(config_path: Option<&Path>, skip_mouse: bool) -> Result<()> {
     let (resolved, cfg) = load_config(config_path)?;
     println!("Applying configuration from {}", resolved.display());
 
@@ -283,20 +308,33 @@ async fn cmd_apply(config_path: Option<&std::path::Path>, skip_mouse: bool) -> R
     };
 
     if let (Some(pp_cfg), Some(ch)) = (&cfg.powerplay, &chan) {
-        powerplay::apply_config(ch.clone(), pp_cfg).await?;
-        println!("  [ok] POWERPLAY LED -> {}", pp_cfg.led_color);
+        let changed = powerplay::apply_config(ch.clone(), pp_cfg).await?;
+        println!(
+            "  [ok] POWERPLAY LED -> {} ({})",
+            pp_cfg.led_color,
+            if changed { "updated" } else { "already synced" }
+        );
     }
 
     if !skip_mouse {
         if let (Some(m_cfg), Some(ch)) = (&cfg.mouse, &chan) {
-            superstrike::apply_config(ch.clone(), m_cfg).await?;
+            let outcome = superstrike::apply_config(ch.clone(), m_cfg).await?;
             let active_dpi = m_cfg
                 .dpi_levels
                 .get(usize::from(m_cfg.active_dpi_index.saturating_sub(1)))
                 .copied()
                 .unwrap_or(0);
+            let note = match (
+                outcome.flash_written,
+                outcome.mode_updated,
+                outcome.dpi_slot_updated,
+            ) {
+                (true, _, _) => "flashed slot",
+                (false, true, _) | (false, _, true) => "flash unchanged, refreshed active state",
+                (false, false, false) => "already synced, flash skipped",
+            };
             println!(
-                "  [ok] Mouse slot {} -> {} DPI ({} Hz), G4={}, G5={}, onboard_mode={}",
+                "  [ok] Mouse slot {} -> {} DPI ({} Hz), G4={}, G5={}, onboard_mode={} ({note})",
                 m_cfg.profile_slot,
                 active_dpi,
                 m_cfg.polling_rate_hz,
@@ -318,6 +356,92 @@ async fn cmd_apply(config_path: Option<&std::path::Path>, skip_mouse: bool) -> R
     }
 
     Ok(())
+}
+
+/// Best-effort apply used by `logictl watch`: reloads config fresh on every USB arrival,
+/// applies each configured device independently, and returns `true` iff every configured
+/// device succeeded without error.
+async fn apply_best_effort(config_path: Option<&Path>) -> bool {
+    let (_, cfg) = match load_config(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("  [err] config load failed: {e:#}");
+            return false;
+        }
+    };
+
+    let mut all_ok = true;
+
+    let api = match HidApi::new() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("  [err] HidApi init failed: {e:#}");
+            return false;
+        }
+    };
+
+    let need_receiver = cfg.powerplay.is_some() || cfg.mouse.is_some();
+    if need_receiver {
+        match open_hidpp_channel_for_pid(&api, POWERPLAY_PID).await {
+            Ok(chan) => {
+                if let Some(pp_cfg) = &cfg.powerplay {
+                    match powerplay::apply_config(chan.clone(), pp_cfg).await {
+                        Ok(changed) => println!(
+                            "  [ok] POWERPLAY LED -> {} ({})",
+                            pp_cfg.led_color,
+                            if changed { "updated" } else { "synced" }
+                        ),
+                        Err(e) => {
+                            eprintln!("  [warn] POWERPLAY apply failed: {e:#}");
+                            all_ok = false;
+                        }
+                    }
+                }
+                if let Some(m_cfg) = &cfg.mouse {
+                    match superstrike::apply_config(chan, m_cfg).await {
+                        Ok(o) => {
+                            let active_dpi = m_cfg
+                                .dpi_levels
+                                .get(usize::from(m_cfg.active_dpi_index.saturating_sub(1)))
+                                .copied()
+                                .unwrap_or(0);
+                            println!(
+                                "  [ok] Mouse -> {} DPI (flash={}, mode_upd={}, dpi_upd={})",
+                                active_dpi, o.flash_written, o.mode_updated, o.dpi_slot_updated
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("  [warn] Mouse apply failed: {e:#}");
+                            all_ok = false;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("  [warn] POWERPLAY receiver unavailable: {e:#}");
+                all_ok = false;
+            }
+        }
+    }
+
+    if let Some(litra_cfg) = &cfg.litra_glow {
+        match litra_ctl::apply_config(litra_cfg) {
+            Ok(()) => {
+                let br = match (litra_cfg.brightness_lumens, litra_cfg.brightness_percent) {
+                    (Some(lm), _) => format!("{lm} lm"),
+                    (None, Some(pct)) => format!("{pct}%"),
+                    (None, None) => "unchanged".into(),
+                };
+                println!("  [ok] Litra Glow -> {}, {}K", br, litra_cfg.temperature_k);
+            }
+            Err(e) => {
+                eprintln!("  [warn] Litra Glow apply failed: {e:#}");
+                all_ok = false;
+            }
+        }
+    }
+
+    all_ok
 }
 
 fn cmd_litra(action: LitraAction) -> Result<()> {
