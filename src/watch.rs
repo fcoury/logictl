@@ -32,6 +32,8 @@ type IOServiceMatchingCallback = extern "C" fn(refcon: *mut c_void, iterator: IO
 unsafe extern "C" {
     static kCFAllocatorDefault: CFAllocatorRef;
     static kCFRunLoopDefaultMode: CFStringRef;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
 
     fn CFStringCreateWithCString(
         alloc: CFAllocatorRef,
@@ -43,6 +45,14 @@ unsafe extern "C" {
         the_type: isize,
         value_ptr: *const c_void,
     ) -> CFNumberRef;
+    fn CFDictionaryCreate(
+        allocator: CFAllocatorRef,
+        keys: *const CFTypeRef,
+        values: *const CFTypeRef,
+        num_values: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> CFTypeRef;
     fn CFDictionarySetValue(
         dict: CFMutableDictionaryRef,
         key: CFTypeRef,
@@ -199,6 +209,12 @@ where
             bail!("IOServiceMatching(IOUSBHostDevice) returned null");
         }
 
+        let prop_match_key_cstr = CString::new("IOPropertyMatch")?;
+        let prop_match_key = CFStringCreateWithCString(
+            kCFAllocatorDefault,
+            prop_match_key_cstr.as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        );
         let key_cstr = CString::new("idVendor")?;
         let key = CFStringCreateWithCString(
             kCFAllocatorDefault,
@@ -211,9 +227,21 @@ where
             K_CF_NUMBER_SINT32_TYPE,
             (&raw const vid).cast::<c_void>(),
         );
-        CFDictionarySetValue(matching, key, val);
+        let keys = [key];
+        let vals = [val];
+        let prop_dict = CFDictionaryCreate(
+            kCFAllocatorDefault,
+            keys.as_ptr(),
+            vals.as_ptr(),
+            1,
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
+        );
+        CFDictionarySetValue(matching, prop_match_key, prop_dict);
+        CFRelease(prop_dict);
         CFRelease(val);
         CFRelease(key);
+        CFRelease(prop_match_key);
 
         let notif_type = CString::new("IOServiceFirstMatch")?;
         let mut iterator: IOIterator = 0;
